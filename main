@@ -37,6 +37,13 @@ local State = {
 	DamageEnabled = true,
 	VisualizerEnabled = true,
 	TeamCheck = false,
+	NoCooldownEnabled = true,
+
+	SpeedEnabled = false,
+	SpeedBoost = 14,
+	StepTPDist = 18,
+	StepTPDelay = 0.045,
+	IsTeleporting = false,
 
 	TimeESPEnabled = true,
 	HighlightTopOnly = false,
@@ -54,12 +61,12 @@ local State = {
 
 	KeyToggleUI = Enum.KeyCode.RightShift,
 	KeyToggleReach = Enum.KeyCode.R,
+	KeyToggleSpeed = Enum.KeyCode.V,
 	KeyTPTop = Enum.KeyCode.Y,
 
 	VisPart = nil,
 	VisAdornment = nil,
 	VisBoxAdornment = nil,
-	HitCooldowns = {},
 
 	GuiESP = {},
 	Highlights = {},
@@ -285,19 +292,53 @@ local function UpdateVisualizer(hrp)
 end
 
 local function GetEquippedWeaponHandle(char)
-	if not char then return nil end
+	if not char then return nil, nil end
 	local tool = char:FindFirstChildOfClass("Tool")
-	if not tool then return nil end
+	if not tool then return nil, nil end
 	local handle = tool:FindFirstChild("Handle")
 	if handle and handle:IsA("BasePart") then
-		return handle
+		return tool, handle
 	end
 	for _, d in ipairs(tool:GetDescendants()) do
 		if d:IsA("BasePart") then
-			return d
+			return tool, d
 		end
 	end
-	return nil
+	return tool, nil
+end
+
+local function StripSwordCooldown(tool)
+	if not tool then return end
+	pcall(function()
+		tool.Enabled = true
+	end)
+	for _, attrName in ipairs({ "Cooldown", "SwingCooldown", "Debounce", "AttackCooldown", "Delay" }) do
+		if tool:GetAttribute(attrName) ~= nil then
+			pcall(function()
+				if type(tool:GetAttribute(attrName)) == "boolean" then
+					tool:SetAttribute(attrName, false)
+				else
+					tool:SetAttribute(attrName, 0)
+				end
+			end)
+		end
+	end
+	for _, obj in ipairs(tool:GetDescendants()) do
+		local lname = string.lower(obj.Name)
+		if obj:IsA("NumberValue") or obj:IsA("IntValue") then
+			if lname:find("cool") or lname:find("delay") or lname:find("wait") or lname:find("speed") then
+				pcall(function()
+					obj.Value = 0
+				end)
+			end
+		elseif obj:IsA("BoolValue") then
+			if lname:find("debounce") or lname:find("cool") or lname:find("swing") or lname:find("busy") then
+				pcall(function()
+					obj.Value = false
+				end)
+			end
+		end
+	end
 end
 
 local function IsInsideReach(originPos, targetPos, radius)
@@ -310,38 +351,38 @@ local function IsInsideReach(originPos, targetPos, radius)
 	return (targetPos - originPos).Magnitude <= (radius * 0.5)
 end
 
-local function StepReachStrike(myChar, myHRP)
-	if not State.ReachEnabled or not myChar or not myHRP then return end
-	local tool = myChar:FindFirstChildOfClass("Tool")
+local function StepReachAndNoCooldown(myChar, myHRP)
+	if not myChar or not myHRP then return end
+	local tool, handle = GetEquippedWeaponHandle(myChar)
 	if not tool then return end
-	local handle = GetEquippedWeaponHandle(myChar)
+
+	if State.NoCooldownEnabled then
+		StripSwordCooldown(tool)
+	end
+
+	if not State.ReachEnabled then return end
 	local originPos = (handle and handle.Position) or myHRP.Position
-	local now = os.clock()
 
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer and not (State.TeamCheck and IsSameTeam(plr)) then
 			local tChar, tHum, tHRP = GetChar(plr)
 			if tChar and tHum and tHum.Health > 0 and tHRP then
-				local lastHit = State.HitCooldowns[plr] or 0
-				if (now - lastHit) >= 0.06 then
-					local hitPart = tChar:FindFirstChild("Head") or tHRP
-					if IsInsideReach(originPos, tHRP.Position, State.ReachSize) or IsInsideReach(originPos, hitPart.Position, State.ReachSize) then
-						State.HitCooldowns[plr] = now
-						if handle then
-							pcall(function()
-								if typeof(firetouchinterest) == "function" then
-									firetouchinterest(handle, hitPart, 0)
-									firetouchinterest(handle, hitPart, 1)
-									firetouchinterest(handle, tHRP, 0)
-									firetouchinterest(handle, tHRP, 1)
-								end
-							end)
-						end
-						if State.DamageEnabled then
-							pcall(function()
-								tool:Activate()
-							end)
-						end
+				local hitPart = tChar:FindFirstChild("Head") or tHRP
+				if IsInsideReach(originPos, tHRP.Position, State.ReachSize) or IsInsideReach(originPos, hitPart.Position, State.ReachSize) then
+					if handle then
+						pcall(function()
+							if typeof(firetouchinterest) == "function" then
+								firetouchinterest(handle, hitPart, 0)
+								firetouchinterest(handle, hitPart, 1)
+								firetouchinterest(handle, tHRP, 0)
+								firetouchinterest(handle, tHRP, 1)
+							end
+						end)
+					end
+					if State.DamageEnabled then
+						pcall(function()
+							tool:Activate()
+						end)
 					end
 				end
 			end
@@ -349,19 +390,58 @@ local function StepReachStrike(myChar, myHRP)
 	end
 end
 
-local function TeleportToTopTimePlayer()
-	local target = State.TopPlayer
-	if not target or not target.Parent then return false end
-	local _, myHum, myHRP = GetChar(LocalPlayer)
-	local tChar, tHum, tHRP = GetChar(target)
-	if not myHum or myHum.Health <= 0 or not myHRP then return false end
+local function StepSafeSpeed(dt, myHum, myHRP)
+	if not State.SpeedEnabled or State.IsTeleporting then return end
+	if not myHum or myHum.Health <= 0 or not myHRP then return end
+	local moveDir = myHum.MoveDirection
+	if moveDir.Magnitude > 0.05 then
+		local stepOffset = moveDir.Unit * (State.SpeedBoost * dt)
+		myHRP.CFrame = myHRP.CFrame + stepOffset
+	end
+end
+
+local function SafeStepTeleportTo(targetPlr)
+	if State.IsTeleporting then return false end
+	if not targetPlr or not targetPlr.Parent then return false end
+	local myChar, myHum, myHRP = GetChar(LocalPlayer)
+	local tChar, tHum, tHRP = GetChar(targetPlr)
+	if not myChar or not myHum or myHum.Health <= 0 or not myHRP then return false end
 	if not tChar or not tHum or tHum.Health <= 0 or not tHRP then return false end
 
-	local backPos = tHRP.Position - (tHRP.CFrame.LookVector * 3.5)
-	pcall(function()
-		myHRP.CFrame = CFrame.lookAt(backPos, tHRP.Position)
+	State.IsTeleporting = true
+	task.spawn(function()
+		local maxSteps = 80
+		for _ = 1, maxSteps do
+			if not State.Alive or not State.IsTeleporting then break end
+			local _, curHum, curHRP = GetChar(LocalPlayer)
+			local _, _, curTargetHRP = GetChar(targetPlr)
+			if not curHum or curHum.Health <= 0 or not curHRP or not curTargetHRP then break end
+
+			local dest = curTargetHRP.Position - (curTargetHRP.CFrame.LookVector * 3.5)
+			local delta = dest - curHRP.Position
+			local dist = delta.Magnitude
+			if dist <= State.StepTPDist then
+				pcall(function()
+					curHRP.AssemblyLinearVelocity = Vector3.zero
+					curHRP.CFrame = CFrame.lookAt(dest, curTargetHRP.Position)
+				end)
+				break
+			else
+				local nextPos = curHRP.Position + delta.Unit * State.StepTPDist
+				pcall(function()
+					curHRP.AssemblyLinearVelocity = Vector3.zero
+					curHRP.CFrame = CFrame.lookAt(nextPos, curTargetHRP.Position)
+				end)
+			end
+			task.wait(State.StepTPDelay)
+		end
+		State.IsTeleporting = false
 	end)
 	return true
+end
+
+local function TeleportToTopTimePlayer()
+	return SafeStepTeleportTo(State.TopPlayer)
 end
 
 local function AddCorner(obj, px)
@@ -513,8 +593,8 @@ end
 
 local HudOverlay = Instance.new("Frame")
 HudOverlay.Name = "ZenxReachHud"
-HudOverlay.Size = UDim2.fromOffset(252, 160)
-HudOverlay.Position = UDim2.new(0, 14, 0.55, 0)
+HudOverlay.Size = UDim2.fromOffset(258, 182)
+HudOverlay.Position = UDim2.new(0, 14, 0.53, 0)
 HudOverlay.BackgroundColor3 = Color3.fromRGB(10, 12, 24)
 HudOverlay.BackgroundTransparency = 0.22
 HudOverlay.BorderSizePixel = 0
@@ -563,19 +643,20 @@ end
 
 local HudReachLbl, HudReachSwatch = MakeHudLine(6, "Reach: 50")
 local HudShapeLbl, _ = MakeHudLine(30, "Shape: Sphere")
-local _, HudDmgSwatch = MakeHudLine(54, "Damage:")
-local _, HudVisSwatch = MakeHudLine(78, "Visualizer:")
+local _, HudNoCDSwatch = MakeHudLine(54, "No Cooldown:")
+local HudSpeedLbl, HudSpeedSwatch = MakeHudLine(78, "Safe Speed: +14")
 local HudTopLbl, _ = MakeHudLine(102, "Top Time: None", TOP_GOLD)
+local HudStatusLbl, _ = MakeHudLine(126, "TP Mode: Step Anti-Pull", CYBER_CYAN)
 
 local HudFooter = Instance.new("TextLabel")
 HudFooter.Size = UDim2.new(1, -16, 0, 18)
-HudFooter.Position = UDim2.new(0, 8, 0, 132)
+HudFooter.Position = UDim2.new(0, 8, 0, 154)
 HudFooter.BackgroundTransparency = 1
 HudFooter.Font = Enum.Font.GothamSemibold
 HudFooter.TextSize = 11
 HudFooter.TextColor3 = Color3.fromRGB(65, 135, 255)
 HudFooter.TextXAlignment = Enum.TextXAlignment.Left
-HudFooter.Text = "[R] Reach | [Y] TP Top | [RShift] UI"
+HudFooter.Text = "[R] Reach | [V] Speed | [Y] TP Top"
 HudFooter.ZIndex = 5
 HudFooter.Parent = HudOverlay
 
@@ -583,8 +664,10 @@ local function RefreshHud()
 	HudReachLbl.Text = "Reach: " .. tostring(State.ReachSize)
 	HudReachSwatch.BackgroundColor3 = State.ReachEnabled and Color3.fromRGB(30, 110, 255) or Color3.fromRGB(60, 66, 84)
 	HudShapeLbl.Text = "Shape: " .. tostring(State.ReachShape)
-	HudDmgSwatch.BackgroundColor3 = State.DamageEnabled and Color3.fromRGB(30, 110, 255) or Color3.fromRGB(60, 66, 84)
-	HudVisSwatch.BackgroundColor3 = State.VisualizerEnabled and Color3.fromRGB(30, 110, 255) or Color3.fromRGB(60, 66, 84)
+	HudNoCDSwatch.BackgroundColor3 = State.NoCooldownEnabled and Color3.fromRGB(30, 110, 255) or Color3.fromRGB(60, 66, 84)
+	HudSpeedLbl.Text = "Safe Speed: +" .. tostring(State.SpeedBoost)
+	HudSpeedSwatch.BackgroundColor3 = State.SpeedEnabled and Color3.fromRGB(30, 110, 255) or Color3.fromRGB(60, 66, 84)
+	HudStatusLbl.Text = State.IsTeleporting and "TP: Stepping..." or ("Step: " .. tostring(State.StepTPDist) .. " st")
 	if State.TopPlayer and State.TopPlayer.Parent then
 		HudTopLbl.Text = "Top: " .. State.TopPlayer.Name .. " (" .. State.TopTimeStr .. ")"
 	else
@@ -595,7 +678,7 @@ RefreshHud()
 
 local ToggleBtn = Instance.new("TextButton")
 ToggleBtn.Size = UDim2.fromOffset(54, 54)
-ToggleBtn.Position = UDim2.new(0, 16, 0.42, 0)
+ToggleBtn.Position = UDim2.new(0, 16, 0.40, 0)
 ToggleBtn.BackgroundColor3 = Color3.fromRGB(10, 13, 24)
 ToggleBtn.Text = "CPZ"
 ToggleBtn.Font = Enum.Font.GothamBlack
@@ -614,7 +697,7 @@ ToggleStroke.Parent = ToggleBtn
 
 local MainFrame = Instance.new("Frame")
 MainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
-MainFrame.Size = UDim2.fromOffset(650, 445)
+MainFrame.Size = UDim2.fromOffset(655, 450)
 MainFrame.Position = UDim2.fromScale(0.5, 0.5)
 MainFrame.BackgroundColor3 = Color3.fromRGB(10, 12, 24)
 MainFrame.BackgroundTransparency = 0
@@ -669,8 +752,8 @@ local function UpdateScale()
 	local cam = Workspace.CurrentCamera
 	if cam then
 		local vp = cam.ViewportSize
-		local sx = math.min(1, (vp.X - 20) / 650)
-		local sy = math.min(1, (vp.Y - 20) / 445)
+		local sx = math.min(1, (vp.X - 20) / 655)
+		local sy = math.min(1, (vp.Y - 20) / 450)
 		UIScale.Scale = math.max(0.52, math.min(sx, sy))
 	end
 end
@@ -703,7 +786,7 @@ TitleLabel.Font = Enum.Font.GothamBlack
 TitleLabel.TextSize = 14
 TitleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
-TitleLabel.Text = "ZENX // STEAL TIME FOR SWORD"
+TitleLabel.Text = "ZENX // STEAL TIME FOR SWORD v2"
 TitleLabel.ZIndex = 8
 TitleLabel.Parent = TopBar
 
@@ -778,7 +861,7 @@ CloseBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
-local reachToggleCtrl
+local reachToggleCtrl, speedToggleCtrl
 
 Track(UserInputService.InputBegan:Connect(function(inp, gp)
 	if gp then return end
@@ -792,6 +875,13 @@ Track(UserInputService.InputBegan:Connect(function(inp, gp)
 			reachToggleCtrl:Set(not State.ReachEnabled)
 		else
 			State.ReachEnabled = not State.ReachEnabled
+			RefreshHud()
+		end
+	elseif inp.KeyCode == State.KeyToggleSpeed then
+		if speedToggleCtrl then
+			speedToggleCtrl:Set(not State.SpeedEnabled)
+		else
+			State.SpeedEnabled = not State.SpeedEnabled
 			RefreshHud()
 		end
 	elseif inp.KeyCode == State.KeyTPTop then
@@ -1190,6 +1280,61 @@ local function CreateTab(name)
 	return api, page
 end
 
+local ReachTab = CreateTab("Reach & Sword")
+ReachTab:Label("Classic Sword No Cooldown")
+ReachTab:Toggle("Remove Sword Cooldown", true, function(v)
+	State.NoCooldownEnabled = v
+	RefreshHud()
+end)
+
+ReachTab:Label("Reach & Visualizer")
+reachToggleCtrl = ReachTab:Toggle("Enable Reach", false, function(v)
+	State.ReachEnabled = v
+	RefreshHud()
+end)
+ReachTab:Slider("Reach Size", 5, 140, 1, 50, function(v)
+	State.ReachSize = v
+	RefreshHud()
+end)
+ReachTab:Button("Shape: Sphere / Box", function()
+	State.ReachShape = (State.ReachShape == "Sphere") and "Box" or "Sphere"
+	RefreshHud()
+end)
+ReachTab:Toggle("Damage / Auto Swing", true, function(v)
+	State.DamageEnabled = v
+	RefreshHud()
+end)
+ReachTab:Toggle("3D Visualizer", true, function(v)
+	State.VisualizerEnabled = v
+	RefreshHud()
+end)
+ReachTab:Toggle("Team Check", false, function(v)
+	State.TeamCheck = v
+end)
+
+local MoveTab = CreateTab("Safe Speed/TP")
+MoveTab:Label("Anti-Rubberband CFrame Speed")
+speedToggleCtrl = MoveTab:Toggle("Safe CFrame Speed", false, function(v)
+	State.SpeedEnabled = v
+	RefreshHud()
+end)
+MoveTab:Slider("Speed Boost (+Studs/s)", 2, 36, 1, 14, function(v)
+	State.SpeedBoost = v
+	RefreshHud()
+end)
+
+MoveTab:Label("Anti-Rubberband Step TP")
+MoveTab:Slider("Step Distance (Studs)", 8, 35, 1, 18, function(v)
+	State.StepTPDist = v
+	RefreshHud()
+end)
+MoveTab:Slider("Step Delay (Seconds)", 0.02, 0.15, 0.005, 0.045, function(v)
+	State.StepTPDelay = v
+end)
+MoveTab:Button("Step TP to Top Time Player", function()
+	TeleportToTopTimePlayer()
+end)
+
 local TimeTab, TimePage = CreateTab("Time ESP")
 TimeTab:Label("Overhead Time & Top Hunter")
 TimeTab:Toggle("Show Overhead Time ESP", true, function(v)
@@ -1204,7 +1349,7 @@ end)
 TimeTab:Toggle("Top Player Gold Tracer", true, function(v)
 	State.TracerTopEnabled = v
 end)
-TimeTab:Button("Teleport Behind Top Time Player", function()
+TimeTab:Button("Step TP Behind Top Time Player", function()
 	TeleportToTopTimePlayer()
 end)
 
@@ -1272,43 +1417,10 @@ local function RebuildTimeBoard(sortedList)
 		StyleRow(rowBtn, 6)
 
 		rowBtn.MouseButton1Click:Connect(function()
-			local _, myHum, myHRP = GetChar(LocalPlayer)
-			local tChar, tHum, tHRP = GetChar(plr)
-			if myHum and myHum.Health > 0 and myHRP and tChar and tHum and tHum.Health > 0 and tHRP then
-				local backPos = tHRP.Position - (tHRP.CFrame.LookVector * 3.5)
-				pcall(function()
-					myHRP.CFrame = CFrame.lookAt(backPos, tHRP.Position)
-				end)
-			end
+			SafeStepTeleportTo(plr)
 		end)
 	end
 end
-
-local ReachTab = CreateTab("Reach")
-ReachTab:Label("Reach & Visualizer")
-reachToggleCtrl = ReachTab:Toggle("Enable Reach", false, function(v)
-	State.ReachEnabled = v
-	RefreshHud()
-end)
-ReachTab:Slider("Reach Size", 5, 140, 1, 50, function(v)
-	State.ReachSize = v
-	RefreshHud()
-end)
-ReachTab:Button("Shape: Sphere / Box", function()
-	State.ReachShape = (State.ReachShape == "Sphere") and "Box" or "Sphere"
-	RefreshHud()
-end)
-ReachTab:Toggle("Damage / Auto Swing", true, function(v)
-	State.DamageEnabled = v
-	RefreshHud()
-end)
-ReachTab:Toggle("3D Visualizer", true, function(v)
-	State.VisualizerEnabled = v
-	RefreshHud()
-end)
-ReachTab:Toggle("Team Check", false, function(v)
-	State.TeamCheck = v
-end)
 
 local VisualTab = CreateTab("RGB & BG")
 VisualTab:Label("RGB & Custom Colors")
@@ -1369,7 +1481,10 @@ end)
 KeysTab:Input("Toggle Reach Key (e.g. R)", "R", function(txt)
 	State.KeyToggleReach = ParseKeyCode(txt, State.KeyToggleReach)
 end)
-KeysTab:Input("TP Top Time Key (e.g. Y)", "Y", function(txt)
+KeysTab:Input("Toggle Speed Key (e.g. V)", "V", function(txt)
+	State.KeyToggleSpeed = ParseKeyCode(txt, State.KeyToggleSpeed)
+end)
+KeysTab:Input("Step TP Top Time Key (e.g. Y)", "Y", function(txt)
 	State.KeyTPTop = ParseKeyCode(txt, State.KeyTPTop)
 end)
 
@@ -1449,8 +1564,9 @@ Track(RunService.RenderStepped:Connect(function(dt)
 		RefreshAllPlayerTimes()
 	end
 
-	local _, _, myHRP = GetChar(LocalPlayer)
+	local _, myHum, myHRP = GetChar(LocalPlayer)
 	UpdateVisualizer(myHRP)
+	StepSafeSpeed(dt, myHum, myHRP)
 
 	local vp = cam.ViewportSize
 	local bottomCenter = Vector2.new(vp.X * 0.5, vp.Y)
@@ -1525,9 +1641,9 @@ Track(RunService.RenderStepped:Connect(function(dt)
 end))
 
 Track(RunService.Heartbeat:Connect(function()
-	if not State.Alive or not State.ReachEnabled then return end
+	if not State.Alive then return end
 	local myChar, _, myHRP = GetChar(LocalPlayer)
-	StepReachStrike(myChar, myHRP)
+	StepReachAndNoCooldown(myChar, myHRP)
 end))
 
 _G.ZenxReachShutdown = function()
